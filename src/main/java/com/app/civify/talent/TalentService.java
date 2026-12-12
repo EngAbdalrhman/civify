@@ -104,6 +104,9 @@ public class TalentService {
     }
 
     private Version append(long user, int expected, Facts facts, Source source, boolean approved) {
+        // Serialize against publication. Withdrawal must be explicit before editing.
+        db.queryForList("SELECT id FROM users WHERE id=? FOR UPDATE",user);
+        if (!db.queryForList("SELECT id FROM talent.publications WHERE user_id=?",user).isEmpty()) throw conflict();
         int changed = db.update("""
             INSERT INTO talent.profile_versions
                 (user_id, revision, title, skills, roles, source_resume_id, source_updated_at, approved)
