@@ -19,13 +19,16 @@ import java.util.stream.Stream;
 public class TalentPilot {
     private final JdbcTemplate db;
 
-    public record Grant(@Positive int revision, @NotBlank String notice) {}
+    public record Grant(@Positive int revision, @NotBlank String notice, boolean match, @NotBlank String country) {}
+    private static final Set<String> COUNTRIES = Set.of(Locale.getISOCountries());
+    public record Sharing(@NotNull UUID publication, @Positive int revision, @NotBlank String notice, boolean share) {}
+    private static final String NOTICE = "talent-v2";
     public record Registration(@NotBlank @Size(max=120) String name,
             @jakarta.validation.constraints.Pattern(regexp="https://[A-Za-z0-9.-]+\\.[a-zA-Z]{2,}/?")
-            @NotNull @Size(max=255) String website) {}
+            @NotNull @Size(max=255) String website, @NotBlank String country) {}
     public record Criteria(@NotBlank @Size(max=120) String title,
             @NotBlank @Size(max=1500) String description, @NotBlank @Size(max=400) String skills) {}
-    public record Decision(@NotNull UUID company, boolean verify) {}
+    public record Decision(@NotNull UUID company, boolean verify, String country) {}
     public record Action(@NotNull UUID ref, @NotBlank String action) {}
 
     private static void require(boolean valid) {
@@ -45,53 +48,95 @@ public class TalentPilot {
 
     public void publish(long user, Grant grant) {
         verifiedUser(user);
-        require("discovery-v1".equals(grant.notice()));
+        require(NOTICE.equals(grant.notice()) && grant.match() && COUNTRIES.contains(grant.country()));
         require(!db.queryForList("""
             SELECT 1 FROM talent.profile_versions v WHERE user_id=? AND revision=? AND approved
             AND revision=(SELECT max(revision) FROM talent.profile_versions WHERE user_id=v.user_id)
             """, user, grant.revision()).isEmpty());
         UUID publication = UUID.randomUUID();
         require(db.update("""
-            INSERT INTO talent.publications(id,user_id,revision,notice) VALUES (?,?,?,?)
+            INSERT INTO talent.publications(id,user_id,revision,notice,country) VALUES (?,?,?,?,?)
             ON CONFLICT(user_id) DO NOTHING
-            """, publication,user,grant.revision(),grant.notice()) == 1);
+            """, publication,user,grant.revision(),grant.notice(),grant.country()) == 1);
         db.update("INSERT INTO talent.index_tasks(id,publication_id) VALUES (?,?)", UUID.randomUUID(),publication);
-        event(user,"GRANT_V1",null,grant.revision());
+        consent(user,"MATCH_OPT_IN",publication,grant.revision(),null);
+    }
+
+    private void consent(long user,String action,UUID ref,int revision,UUID company) {
+        db.update("""
+            INSERT INTO talent.events(actor,action,reference_id,revision,notice,company_id)
+            VALUES (?,?,?,?,?,?)
+            """,user,action,ref,revision,NOTICE,company);
+    }
+
+    public void share(long user, Sharing request) {
+        verifiedUser(user);
+        require(request.share() && NOTICE.equals(request.notice()));
+        require(db.update("""
+            UPDATE talent.publications SET shared_at=now()
+            WHERE user_id=? AND id=? AND revision=? AND shared_at IS NULL
+              AND id IN (SELECT id FROM talent.matchable)
+            """,user,request.publication(),request.revision())==1);
+        consent(user,"SHARE_OPT_IN",request.publication(),request.revision(),null);
+    }
+
+    public void hide(long user) {
+        db.queryForList("SELECT id FROM users WHERE id=? FOR UPDATE",user);
+        var grants=db.queryForList("""
+            UPDATE talent.publications SET shared_at=NULL WHERE user_id=? AND shared_at IS NOT NULL
+            RETURNING id,revision
+            """,user);
+        for (var grant: grants) {
+            UUID id=(UUID)grant.get("id");
+            db.update("DELETE FROM talent.contacts WHERE publication_id=?",id);
+            consent(user,"SHARE_WITHDRAW",id,(int)grant.get("revision"),null);
+        }
     }
 
     public void withdraw(long user, boolean erase) {
         db.queryForList("SELECT id FROM users WHERE id=? FOR UPDATE",user);
-        db.update("DELETE FROM talent.publications WHERE user_id=?",user);
+        hide(user);
+        for (var grant: db.queryForList("DELETE FROM talent.publications WHERE user_id=? RETURNING id,revision,notice",user)) {
+            consent(user,NOTICE.equals(grant.get("notice")) ? "MATCH_WITHDRAW" : "LEGACY_CLEAR",
+                    (UUID)grant.get("id"),(int)grant.get("revision"),null);
+        }
         if (erase) db.update("DELETE FROM talent.profile_versions WHERE user_id=?",user);
         event(user,erase ? "DELETE_PROFILE" : "WITHDRAW",null,null);
     }
 
     public void register(long user, Registration r) {
         verifiedUser(user);
+        require(COUNTRIES.contains(r.country()));
         UUID id = UUID.randomUUID();
         require(db.update("""
-            INSERT INTO talent.companies(id,owner_id,name,website) VALUES (?,?,?,?) ON CONFLICT DO NOTHING
-            """,id,user,r.name().strip(),r.website()) == 1);
+            INSERT INTO talent.companies(id,owner_id,name,website,country) VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING
+            """,id,user,r.name().strip(),r.website(),r.country()) == 1);
         event(user,"REGISTER",id,null);
     }
 
     public List<Map<String,Object>> companies() {
         return db.queryForList("""
-            SELECT c.id,c.name,c.website,c.state,u.email FROM talent.companies c
+            SELECT c.id,c.name,c.website,c.state,u.email,c.country FROM talent.companies c
             JOIN users u ON u.id=c.owner_id ORDER BY c.created_at DESC
             """);
     }
 
     public void decide(long admin, Decision d) {
         String state = d.verify() ? "VERIFIED" : "SUSPENDED";
-        require(db.update("UPDATE talent.companies SET state=? WHERE id=? AND owner_id<>?",
-            state,d.company(),admin) == 1);
+        if (d.verify()) {
+            require(d.country()!=null && COUNTRIES.contains(d.country()));
+            require(db.update("""
+                UPDATE talent.companies SET state='VERIFIED',country=? WHERE id=? AND owner_id<>?
+                AND (country IS NULL OR country=?)
+                """,d.country(),d.company(),admin,d.country())==1);
+        } else require(db.update("UPDATE talent.companies SET state='SUSPENDED' WHERE id=? AND owner_id<>?",
+            d.company(),admin) == 1);
         event(admin,state,d.company(),null);
     }
 
     private UUID company(long owner) {
         verifiedUser(owner);
-        return db.query("SELECT id FROM talent.companies WHERE owner_id=? AND state='VERIFIED' FOR UPDATE",
+        return db.query("SELECT id FROM talent.companies WHERE owner_id=? AND state='VERIFIED' AND country IS NOT NULL FOR UPDATE",
             (rs,n) -> rs.getObject(1,UUID.class),owner).stream().findFirst()
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.FORBIDDEN));
     }
@@ -111,9 +156,10 @@ public class TalentPilot {
     }
 
     public Map<String,Object> dashboard(long user) {
-        var companies = db.queryForList("SELECT name,state FROM talent.companies WHERE owner_id=?",user);
+        var companies = db.queryForList("SELECT name,state,country FROM talent.companies WHERE owner_id=?",user);
         var publication = db.queryForList("""
-            SELECT p.revision,t.state FROM talent.publications p JOIN talent.index_tasks t ON t.publication_id=p.id
+            SELECT p.id,p.revision,t.state,p.notice,p.country,p.shared_at IS NOT NULL AS shared
+            FROM talent.publications p JOIN talent.index_tasks t ON t.publication_id=p.id
             WHERE p.user_id=?
             """,user);
         var jobs = db.queryForList("""
@@ -125,11 +171,31 @@ public class TalentPilot {
             SELECT a.ref,c.name,c.website,j.title,j.description,j.skills,a.response FROM talent.contacts a
             JOIN talent.eligible e ON a.publication_id=e.id JOIN talent.jobs j ON j.id=a.job_id
             JOIN talent.companies c ON c.id=j.company_id JOIN users u ON u.id=c.owner_id
-            WHERE e.user_id=? AND a.response IS NOT NULL AND (a.response='ACCEPTED' OR
+            WHERE e.user_id=? AND c.country=e.country AND a.response IS NOT NULL AND (a.response='ACCEPTED' OR
                 (c.state='VERIFIED' AND u.status='ACTIVE' AND NOT u.is_deleted AND u.is_email_verified))
             ORDER BY a.invited_at DESC
             """,user);
-        return Map.of("companies",companies,"publication",publication,"jobs",jobs,"invitations",invitations);
+        var withdrawals = db.queryForList("""
+            SELECT w.ref,w.scope FROM talent.withdrawals w JOIN talent.companies c ON c.id=w.company_id
+            WHERE c.owner_id=? ORDER BY w.created_at DESC
+            """,user);
+        return Map.of("companies",companies,"publication",publication,"jobs",jobs,"invitations",invitations,
+                "withdrawals",withdrawals,"countries",COUNTRIES);
+    }
+
+    // Private recommendations do not create a recruiter-visible contact.
+    public List<Map<String,Object>> recommendations(long user) {
+        return db.queryForList("""
+            SELECT c.name,j.title,j.description,j.skills FROM talent.matchable m
+            JOIN talent.index_tasks t ON t.publication_id=m.id
+            JOIN talent.index_tasks q ON q.model=t.model AND q.state='READY'
+            JOIN talent.jobs j ON j.id=q.job_id
+            JOIN talent.companies c ON c.id=j.company_id
+            JOIN users owner_account ON owner_account.id=c.owner_id
+            WHERE m.user_id=? AND c.country=m.country AND t.state='READY' AND c.owner_id<>m.user_id AND c.state='VERIFIED'
+              AND owner_account.status='ACTIVE' AND NOT owner_account.is_deleted AND owner_account.is_email_verified
+            ORDER BY t.embedding::vector <=> q.embedding::vector, j.id LIMIT 10
+            """,user);
     }
 
     static List<String> terms(String text) {
@@ -151,14 +217,15 @@ public class TalentPilot {
             INSERT INTO talent.contacts(ref,job_id,publication_id)
             SELECT gen_random_uuid(),q.job_id,e.id FROM talent.index_tasks q
             JOIN talent.index_tasks t ON t.model=q.model AND t.state='READY'
-            JOIN talent.eligible e ON e.id=t.publication_id
-            WHERE q.job_id=? AND e.user_id<>? ON CONFLICT DO NOTHING
+            JOIN talent.allowed_pairs e ON e.id=t.publication_id AND e.job_id=q.job_id
+            JOIN talent.publications p ON p.id=e.id AND p.shared_at IS NOT NULL
+            WHERE q.job_id=? AND e.user_id<>? FOR SHARE OF p ON CONFLICT DO NOTHING
             """,job,user);
         var matches = db.query("""
             SELECT a.ref,e.title,e.roles,e.skills,a.saved,a.response,j.skills AS required,
-                CASE WHEN a.response='ACCEPTED' THEN u.email END AS email,
+                CASE WHEN a.response='ACCEPTED' AND a.email_digest=sha256(convert_to(u.email,'UTF8')) THEN u.email END AS email,
                 1-(t.embedding::vector <=> q.embedding::vector) AS similarity
-            FROM talent.contacts a JOIN talent.eligible e ON e.id=a.publication_id
+            FROM talent.contacts a JOIN talent.allowed_pairs e ON e.id=a.publication_id AND e.job_id=a.job_id
             JOIN users u ON u.id=e.user_id
             JOIN talent.jobs j ON j.id=a.job_id
             JOIN talent.index_tasks t ON t.publication_id=e.id
@@ -196,8 +263,8 @@ public class TalentPilot {
             AND created_at>now()-interval '1 day'
             """,Integer.class,company)<20);
         require(db.update("UPDATE talent.contacts a SET "+update+"""
-             FROM talent.jobs j,talent.eligible e
-             WHERE a.job_id=j.id AND e.id=a.publication_id AND j.company_id=? AND a.ref=?
+             FROM talent.allowed_pairs e
+             WHERE a.job_id=e.job_id AND e.id=a.publication_id AND e.company_id=? AND a.ref=?
                AND (NOT ? OR a.response IS NULL)
             """,company,request.ref(),invite)==1);
         event(user,request.action(),company,null);
@@ -207,12 +274,15 @@ public class TalentPilot {
         require(Set.of("ACCEPTED","DECLINED","REVOKED").contains(request.action()));
         String expected = request.action().equals("REVOKED") ? "ACCEPTED" : "PENDING";
         var companies = db.query("""
-            UPDATE talent.contacts a SET response=? FROM talent.jobs j,talent.companies c,talent.eligible e
-            WHERE a.ref=? AND a.response=? AND a.job_id=j.id AND c.id=j.company_id
-              AND (c.state='VERIFIED' OR ?='REVOKED') AND e.id=a.publication_id AND e.user_id=?
-            RETURNING c.id
-            """,(rs,n) -> rs.getObject(1,UUID.class),request.action(),request.ref(),expected,request.action(),user);
+            UPDATE talent.contacts a SET response=?,email_digest=CASE WHEN ?='ACCEPTED'
+                THEN sha256(convert_to(u.email,'UTF8')) END
+            FROM talent.jobs j,talent.publications p,users u
+            WHERE a.ref=? AND a.response=? AND a.job_id=j.id AND p.id=a.publication_id AND p.user_id=? AND u.id=p.user_id
+              AND (?='REVOKED' OR EXISTS (SELECT 1 FROM talent.allowed_pairs e WHERE e.id=p.id AND e.job_id=j.id))
+            RETURNING j.company_id,p.revision
+            """,(rs,n) -> Map.entry(rs.getObject(1,UUID.class),rs.getInt(2)),request.action(),request.action(),
+                request.ref(),expected,user,request.action());
         require(companies.size()==1);
-        event(user,request.action(),companies.getFirst(),null);
+        consent(user,request.action(),request.ref(),companies.getFirst().getValue(),companies.getFirst().getKey());
     }
 }

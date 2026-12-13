@@ -49,7 +49,7 @@ public class TalentIndexer {
                     THEN 'passage: ' || e.title || ' ' || e.skills || ' ' || e.roles
                     ELSE 'query: ' || j.title || ' ' || j.skills || ' ' || j.description END AS input
                 FROM talent.index_tasks t
-                LEFT JOIN talent.eligible e ON e.id=t.publication_id
+                LEFT JOIN talent.matchable e ON e.id=t.publication_id
                 LEFT JOIN talent.jobs j ON j.id=t.job_id
                 LEFT JOIN talent.companies c ON c.id=j.company_id
                 WHERE t.state IN ('QUEUED','WORKING') AND t.available_at<=now()
@@ -67,7 +67,7 @@ public class TalentIndexer {
             db.update("""
                 UPDATE talent.index_tasks SET embedding=CAST(? AS real[]), model=?, state='READY', lease=NULL
                 WHERE id=? AND lease=? AND available_at>now()
-                AND (publication_id IN (SELECT id FROM talent.eligible) OR job_id IN
+                AND (publication_id IN (SELECT id FROM talent.matchable) OR job_id IN
                     (SELECT j.id FROM talent.jobs j JOIN talent.companies c ON c.id=j.company_id WHERE c.state='VERIFIED'))
                 """, vector, model, task.id(), token);
         } catch (RuntimeException failure) {

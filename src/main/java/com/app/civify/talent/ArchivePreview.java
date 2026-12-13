@@ -11,6 +11,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.multipart.MultipartFile;
 import software.amazon.awssdk.services.s3.S3Client;
 
 import java.io.ByteArrayInputStream;
@@ -64,8 +65,34 @@ public class ArchivePreview {
             if (bytes.length != ref.size() || !MessageDigest.isEqual(HexFormat.of().parseHex(ref.hash()),
                     MessageDigest.getInstance("SHA-256").digest(bytes)))
                 throw new IllegalArgumentException();
+            return extract(bytes,ref.pdf());
+        } catch (Exception failure) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
+        } finally {
+            permits.release();
+        }
+    }
+
+    // Preview only. Do not call the normal parser, which archives uploads.
+    public List<String> recent(MultipartFile file) {
+        String name=Objects.toString(file.getOriginalFilename(),"").toLowerCase(Locale.ROOT);
+        if (file.isEmpty() || file.getSize()>LIMIT || !(name.endsWith(".pdf") || name.endsWith(".docx")))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        if (!permits.tryAcquire()) throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS);
+        try (var stream=file.getInputStream()) {
+            byte[] bytes=stream.readNBytes(LIMIT+1);
+            if (bytes.length>LIMIT) throw new IllegalArgumentException();
+            return extract(bytes,name.endsWith(".pdf"));
+        } catch (Exception failure) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
+        } finally {
+            permits.release();
+        }
+    }
+
+    private static List<String> extract(byte[] bytes,boolean isPdf) throws java.io.IOException {
             String text;
-            if (ref.pdf()) {
+            if (isPdf) {
                 try (var pdf = Loader.loadPDF(bytes)) {
                     if (pdf.isEncrypted() || pdf.getNumberOfPages()>15) throw new IllegalArgumentException();
                     text = new PDFTextStripper().getText(pdf);
@@ -76,11 +103,6 @@ public class ArchivePreview {
                 }
             }
             return suggest(text);
-        } catch (Exception failure) {
-            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
-        } finally {
-            permits.release();
-        }
     }
 
     static List<String> suggest(String text) {

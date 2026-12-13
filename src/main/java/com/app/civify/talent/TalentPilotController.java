@@ -21,6 +21,14 @@ public class TalentPilotController {
     private final TalentPilot pilot;
     private final ArchivePreview archive;
 
+    @PostMapping(value="/me/recent/preview", consumes="multipart/form-data")
+    public CommonResponse<?> recent(@AuthenticationPrincipal UserPrincipal user,
+            @RequestParam("file") org.springframework.web.multipart.MultipartFile file) {
+        if (user == null || !user.isEnabled())
+            throw new ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN);
+        return CommonResponse.success(archive.recent(file));
+    }
+
     @GetMapping("/dashboard")
     public CommonResponse<?> dashboard(@AuthenticationPrincipal UserPrincipal user) {
         return CommonResponse.success(pilot.dashboard(user.getId()));
@@ -45,6 +53,23 @@ public class TalentPilotController {
     @DeleteMapping("/me/publication")
     public CommonResponse<?> withdraw(@AuthenticationPrincipal UserPrincipal user) {
         pilot.withdraw(user.getId(),false);
+        return CommonResponse.success(true);
+    }
+
+    @GetMapping("/me/recommendations")
+    public CommonResponse<?> recommendations(@AuthenticationPrincipal UserPrincipal user) {
+        return CommonResponse.success(pilot.recommendations(user.getId()));
+    }
+
+    @PostMapping("/me/sharing")
+    public CommonResponse<?> share(@AuthenticationPrincipal UserPrincipal user, @Valid @RequestBody TalentPilot.Sharing request) {
+        pilot.share(user.getId(),request);
+        return CommonResponse.success(true);
+    }
+
+    @DeleteMapping("/me/sharing")
+    public CommonResponse<?> hide(@AuthenticationPrincipal UserPrincipal user) {
+        pilot.hide(user.getId());
         return CommonResponse.success(true);
     }
 

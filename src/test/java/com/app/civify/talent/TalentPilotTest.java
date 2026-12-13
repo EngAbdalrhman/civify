@@ -50,6 +50,8 @@ class TalentPilotTest {
         ReflectionTestUtils.setField(archive,"enabled",true);
         ReflectionTestUtils.setField(archive,"storage",true);
         ReflectionTestUtils.setField(archive,"bucket","test");
+        assertEquals(List.of("Java","PostgreSQL"),archive.recent(
+            new org.springframework.mock.web.MockMultipartFile("file","latest.docx","application/octet-stream",bytes)));
         assertTrue(archive.list(2).isEmpty());
         assertThrows(ResponseStatusException.class,()->archive.preview(2,1));
         verifyNoInteractions(s3);
@@ -93,7 +95,8 @@ class TalentPilotTest {
                 db.execute("INSERT INTO groups VALUES (1,'Super Admin')");
                 db.execute("CREATE TABLE permissions(id serial PRIMARY KEY,name text,description text,category text)");
                 db.execute("CREATE TABLE group_permissions(group_id int,permission_id int)");
-                for (String file:List.of("V43__private_talent_profiles.sql","V44__talent_pilot.sql"))
+                for (String file:List.of("V43__private_talent_profiles.sql","V44__talent_pilot.sql",
+                        "V45__separate_talent_permissions.sql"))
                     ScriptUtils.executeSqlScript(conn,new ClassPathResource("db/migration/"+file));
                 var profiles=new TalentService(mock(ResumeRepository.class),db);
                 var pilot=new TalentPilot(db);
@@ -108,22 +111,49 @@ class TalentPilotTest {
                 ReflectionTestUtils.setField(worker,"model","synthetic-v1");
                 var facts=new TalentService.Facts("Engineer","Java, SQL","Developer");
                 profiles.save(1,new TalentService.Edit(0,facts,null));
-                assertThrows(ResponseStatusException.class,()->pilot.publish(1,new TalentPilot.Grant(1,"discovery-v1")));
+                assertThrows(ResponseStatusException.class,()->pilot.publish(1,new TalentPilot.Grant(1,"talent-v2",true,"EG")));
                 profiles.approve(1,new TalentService.Approval(1));
-                pilot.register(2,new TalentPilot.Registration("Pilot","https://example.test"));
+                pilot.register(2,new TalentPilot.Registration("Pilot","https://example.test","EG"));
                 var criteria=new TalentPilot.Criteria("Engineer","Java backend","Java, Docker");
                 assertThrows(ResponseStatusException.class,()->pilot.createJob(2,criteria));
                 var company=(UUID)pilot.companies().getFirst().get("id");
-                assertThrows(ResponseStatusException.class,()->pilot.decide(2,new TalentPilot.Decision(company,true)));
-                pilot.decide(3,new TalentPilot.Decision(company,true));
+                assertThrows(ResponseStatusException.class,()->pilot.decide(2,new TalentPilot.Decision(company,true,"EG")));
+                assertThrows(ResponseStatusException.class,()->pilot.decide(3,new TalentPilot.Decision(company,true,"FR")));
+                pilot.decide(3,new TalentPilot.Decision(company,true,"EG"));
                 UUID job=pilot.createJob(2,criteria);
                 worker.tick();
                 assertTrue(pilot.results(2,job).isEmpty());
-                pilot.publish(1,new TalentPilot.Grant(2,"discovery-v1"));
+                assertThrows(ResponseStatusException.class,()->pilot.publish(1,new TalentPilot.Grant(2,"discovery-v1",true,"EG")));
+                assertThrows(ResponseStatusException.class,()->pilot.publish(1,new TalentPilot.Grant(2,"talent-v2",false,"EG")));
+                assertThrows(ResponseStatusException.class,()->pilot.publish(1,new TalentPilot.Grant(2,"talent-v2",true,"ZZ")));
+                pilot.publish(1,new TalentPilot.Grant(2,"talent-v2",true,"EG"));
                 assertTrue(pilot.results(2,job).isEmpty());
                 worker.tick();
-                pilot.register(4,new TalentPilot.Registration("Other","https://other.test"));
-                pilot.decide(3,new TalentPilot.Decision(db.queryForObject("SELECT id FROM talent.companies WHERE owner_id=4",UUID.class),true));
+                assertTrue(pilot.results(2,job).isEmpty());
+                assertEquals(1,pilot.recommendations(1).size());
+                var grant=new TalentPilot.Sharing(db.queryForObject("SELECT id FROM talent.publications WHERE user_id=1",UUID.class),
+                    2,"talent-v2",true);
+                assertThrows(ResponseStatusException.class,()->pilot.share(5,grant));
+                pilot.share(1,grant);
+                pilot.register(4,new TalentPilot.Registration("Other","https://other.test","FR"));
+                pilot.decide(3,new TalentPilot.Decision(db.queryForObject("SELECT id FROM talent.companies WHERE owner_id=4",UUID.class),true,"FR"));
+                UUID frenchJob=pilot.createJob(4,criteria);
+                worker.tick();
+                assertTrue(pilot.results(4,frenchJob).isEmpty());
+                assertEquals(1,pilot.recommendations(1).size());
+                profiles.save(5,new TalentService.Edit(0,facts,null));
+                profiles.approve(5,new TalentService.Approval(1));
+                pilot.publish(5,new TalentPilot.Grant(2,"talent-v2",true,"FR"));
+                worker.tick();
+                pilot.share(5,new TalentPilot.Sharing(db.queryForObject("SELECT id FROM talent.publications WHERE user_id=5",UUID.class),
+                    2,"talent-v2",true));
+                assertEquals(1,pilot.results(4,frenchJob).size());
+                assertEquals(1,pilot.results(2,job).size());
+                assertEquals(0,db.queryForObject("""
+                    SELECT count(*) FROM talent.contacts a JOIN talent.publications p ON p.id=a.publication_id
+                    JOIN talent.jobs j ON j.id=a.job_id JOIN talent.companies c ON c.id=j.company_id
+                    WHERE c.country<>p.country
+                    """,Integer.class));
                 assertThrows(ResponseStatusException.class,()->pilot.results(4,job));
                 var match=pilot.results(2,job).getFirst();
                 assertEquals(List.of("docker"),match.unknown());
@@ -141,13 +171,21 @@ class TalentPilotTest {
                 assertEquals("demo1@example.test",pilot.results(2,job).getFirst().email());
                 pilot.respond(1,new TalentPilot.Action(match.ref(),"REVOKED"));
                 assertNull(pilot.results(2,job).getFirst().email());
-                pilot.decide(3,new TalentPilot.Decision(company,false));
+                pilot.decide(3,new TalentPilot.Decision(company,false,null));
                 assertThrows(ResponseStatusException.class,()->pilot.results(2,job));
-                pilot.decide(3,new TalentPilot.Decision(company,true));
+                pilot.decide(3,new TalentPilot.Decision(company,true,"EG"));
+                pilot.hide(1);
+                assertEquals(1,pilot.recommendations(1).size());
+                assertTrue(pilot.results(2,job).isEmpty());
+                assertEquals(2,((List<?>)pilot.dashboard(2).get("withdrawals")).size());
+                pilot.share(1,grant);
+                assertNotEquals(match.ref(),pilot.results(2,job).getFirst().ref());
                 pilot.withdraw(1,false);
+                assertTrue(pilot.recommendations(1).isEmpty());
                 assertTrue(pilot.results(2,job).isEmpty());
                 assertThrows(ResponseStatusException.class,()->pilot.act(2,invite));
                 pilot.withdraw(1,true);
+                pilot.withdraw(5,true);
                 assertEquals(0,db.queryForObject("SELECT count(*) FROM talent.profile_versions",Integer.class));
             } finally {
                 conn.rollback();
