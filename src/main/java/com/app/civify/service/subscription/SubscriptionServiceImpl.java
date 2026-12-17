@@ -55,6 +55,10 @@ import java.util.Optional;
 @Slf4j
 public class SubscriptionServiceImpl extends CommonService implements SubscriptionService {
 
+    // Blocks only an immediate second submit of the same checkout.
+    private static final long PENDING_RETRY_WINDOW_SECONDS = 10;
+
+
     private final SubscriptionPlanRepository planRepository;
     private final UserSubscriptionRepository subscriptionRepository;
     private final PromoCodeRepository promoCodeRepository;
@@ -137,26 +141,18 @@ public class SubscriptionServiceImpl extends CommonService implements Subscripti
         }
         // =============================================================
 
-        Optional<UserSubscription> pendingSubscription = subscriptionRepository
-                .findByUserIdAndStatus(userId, SubscriptionStatus.PENDING)
-                .stream()
-                .findFirst();
-
-        if (pendingSubscription.isPresent()) {
-            UserSubscription pending = pendingSubscription.get();
-            // Check if it's stale (older than 5 minutes)
-            if (pending.getCreatedAt() != null && 
-                pending.getCreatedAt().isBefore(LocalDateTime.now().minusSeconds(10))) {
-                
-                log.info("Found stale pending subscription {} created at {}. Marking as CANCELLED.", 
-                        pending.getId(), pending.getCreatedAt());
-                
-                pending.setStatus(SubscriptionStatus.CANCELLED);
-                subscriptionRepository.save(pending);
-                // Allow proceeding to create new one
-            } else {
+        // A PENDING subscription only means a checkout was started. After a failed or
+        // abandoned payment it must not block a new attempt, so every pending row older
+        // than the double-submit window is cancelled (not just the first one found).
+        // A missing timestamp is treated as stale instead of blocking forever.
+        LocalDateTime doubleSubmitWindow = LocalDateTime.now().minusSeconds(PENDING_RETRY_WINDOW_SECONDS);
+        for (UserSubscription pending : subscriptionRepository.findByUserIdAndStatus(userId, SubscriptionStatus.PENDING)) {
+            if (pending.getCreatedAt() != null && pending.getCreatedAt().isAfter(doubleSubmitWindow)) {
                 throw new BadRequestException("subscription.pending.exists");
             }
+            log.info("Cancelling stale pending subscription {} created at {}", pending.getId(), pending.getCreatedAt());
+            pending.setStatus(SubscriptionStatus.CANCELLED);
+            subscriptionRepository.save(pending);
         }
 
         // Block same-plan subscription (user already has active subscription for THIS plan)
@@ -184,12 +180,11 @@ public class SubscriptionServiceImpl extends CommonService implements Subscripti
             boolean isFreePlan = FREE_PLAN_NAME.equalsIgnoreCase(currentActiveSub.get().getPlan().getName());
             
             if (!isFreePlan) {
-                // Queue upgrade: new subscription starts when current one ends
+                // Queue upgrade: new subscription starts when current one ends.
+                // Do not touch the current plan here: this runs before payment, and a
+                // failed or abandoned checkout used to switch off its auto-renew.
+                // activateSubscription replaces the current plan once payment succeeds.
                 subscriptionStartDate = currentActiveSub.get().getEndDate();
-                // Disable auto-renew on current subscription
-                UserSubscription current = currentActiveSub.get();
-                current.setAutoRenew(false);
-                subscriptionRepository.save(current);
                 log.info("Queued upgrade for user {}. New plan starts after current expires on {}", userId, subscriptionStartDate);
             }
         }

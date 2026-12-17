@@ -15,7 +15,10 @@ import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 
 import org.springframework.beans.factory.annotation.Value;
+import com.app.civify.util.JwtConstants;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseCookie;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -39,6 +42,9 @@ public class AuthController {
     private final PasswordRecoveryService passwordRecoveryService;
     private final ExtensionOAuthCodeService extensionOAuthCodeService;
     private final ExtensionOAuthService extensionOAuthService;
+
+    @Value("${refresh.token.secure}")
+    private boolean secureToken;
 
     @Value("${app.frontend.base-url}")
     private String frontendUrl;
@@ -133,7 +139,20 @@ public class AuthController {
     public ResponseEntity<AuthResponse> verify2FA(
             @RequestParam("username") String username,
             @RequestParam("code") String code) {
-        return ResponseEntity.ok(authService.verifyOtp(username, code));
+        AuthResponse auth = authService.verifyOtp(username, code);
+        // Browser sessions renew through the httpOnly cookie, as after password login.
+        // Without it a 2FA session ended when the 15-minute access token expired.
+        if (auth != null && auth.getRefreshToken() != null) {
+            ResponseCookie refreshCookie = ResponseCookie.from(JwtConstants.REFRESH_TOKEN_COOKIE_NAME, auth.getRefreshToken())
+                    .httpOnly(true)
+                    .secure(secureToken)
+                    .path(JwtConstants.TOKEN_COOKIE_PATH)
+                    .maxAge(JwtConstants.REFRESH_TOKEN_COOKIE_MAX_AGE)
+                    .sameSite("None")
+                    .build();
+            return ResponseEntity.ok().header(HttpHeaders.SET_COOKIE, refreshCookie.toString()).body(auth);
+        }
+        return ResponseEntity.ok(auth);
     }
 
 
