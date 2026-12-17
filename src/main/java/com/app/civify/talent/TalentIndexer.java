@@ -43,6 +43,11 @@ public class TalentIndexer {
     // Claim and commit before inference. The new lease fences timed-out workers.
     public void tick() {
         UUID token = UUID.randomUUID();
+        // A lease that expired four times (crash or hang) fails like a provider error.
+        db.update("""
+            UPDATE talent.index_tasks SET state='FAILED', lease=NULL
+            WHERE state='WORKING' AND available_at<=now() AND attempts>=4
+            """);
         var tasks = db.query("""
             WITH next AS (
                 SELECT t.id, CASE WHEN t.job_id IS NULL

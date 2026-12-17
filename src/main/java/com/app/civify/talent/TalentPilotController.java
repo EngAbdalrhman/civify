@@ -50,6 +50,12 @@ public class TalentPilotController {
         return CommonResponse.success(true);
     }
 
+    @PutMapping("/me/publication")
+    public CommonResponse<?> update(@AuthenticationPrincipal UserPrincipal user, @Valid @RequestBody TalentPilot.Grant grant) {
+        pilot.update(user.getId(),grant);
+        return CommonResponse.success(true);
+    }
+
     @DeleteMapping("/me/publication")
     public CommonResponse<?> withdraw(@AuthenticationPrincipal UserPrincipal user) {
         pilot.withdraw(user.getId(),false);

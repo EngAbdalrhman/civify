@@ -35,10 +35,18 @@ public class TalentPilot {
         if (!valid) throw new ResponseStatusException(HttpStatus.CONFLICT);
     }
 
+    private static final int DAILY_SEARCHES = 300;
+
+    // Candidate consent changes lock the account row to serialize with profile edits.
+    // Employer reads only check status, so searches never block account updates.
     private void verifiedUser(long user) {
+        verifiedUser(user, true);
+    }
+
+    private void verifiedUser(long user, boolean lock) {
         require(!db.queryForList("""
-            SELECT id FROM users WHERE id=? AND status='ACTIVE' AND is_email_verified AND NOT is_deleted FOR UPDATE
-            """, user).isEmpty());
+            SELECT id FROM users WHERE id=? AND status='ACTIVE' AND is_email_verified AND NOT is_deleted
+            """ + (lock ? " FOR UPDATE" : ""), user).isEmpty());
     }
 
     private void event(long user, String action, UUID company, Integer revision) {
@@ -53,6 +61,12 @@ public class TalentPilot {
             SELECT 1 FROM talent.profile_versions v WHERE user_id=? AND revision=? AND approved
             AND revision=(SELECT max(revision) FROM talent.profile_versions WHERE user_id=v.user_id)
             """, user, grant.revision()).isEmpty());
+        // Legacy discovery-v1 grants authorize nothing. Replace them instead of
+        // making the candidate clear them first.
+        for (var legacy: db.queryForList("""
+                DELETE FROM talent.publications WHERE user_id=? AND notice<>? RETURNING id,revision
+                """,user,NOTICE))
+            consent(user,"LEGACY_CLEAR",(UUID)legacy.get("id"),(int)legacy.get("revision"),null);
         UUID publication = UUID.randomUUID();
         require(db.update("""
             INSERT INTO talent.publications(id,user_id,revision,notice,country) VALUES (?,?,?,?,?)
@@ -60,6 +74,30 @@ public class TalentPilot {
             """, publication,user,grant.revision(),grant.notice(),grant.country()) == 1);
         db.update("INSERT INTO talent.index_tasks(id,publication_id) VALUES (?,?)", UUID.randomUUID(),publication);
         consent(user,"MATCH_OPT_IN",publication,grant.revision(),null);
+    }
+
+    // Apply a newer approved revision to the active publication. The request is the
+    // candidate's confirmation for the new text; sharing and invitations are kept.
+    public void update(long user, Grant grant) {
+        verifiedUser(user);
+        require(NOTICE.equals(grant.notice()) && grant.match());
+        require(!db.queryForList("""
+            SELECT 1 FROM talent.profile_versions v WHERE user_id=? AND revision=? AND approved
+            AND revision=(SELECT max(revision) FROM talent.profile_versions WHERE user_id=v.user_id)
+            """, user, grant.revision()).isEmpty());
+        var updated = db.queryForList("""
+            UPDATE talent.publications SET revision=? WHERE user_id=? AND notice=? AND country=? AND revision<>?
+            RETURNING id,shared_at IS NOT NULL AS shared
+            """,grant.revision(),user,NOTICE,grant.country(),grant.revision());
+        require(updated.size()==1);
+        UUID publication=(UUID)updated.getFirst().get("id");
+        db.update("""
+            UPDATE talent.index_tasks SET state='QUEUED',embedding=NULL,model=NULL,lease=NULL,attempts=0,
+                available_at=now() WHERE publication_id=?
+            """,publication);
+        consent(user,"MATCH_UPDATE",publication,grant.revision(),null);
+        if (Boolean.TRUE.equals(updated.getFirst().get("shared")))
+            consent(user,"SHARE_UPDATE",publication,grant.revision(),null);
     }
 
     private void consent(long user,String action,UUID ref,int revision,UUID company) {
@@ -125,18 +163,29 @@ public class TalentPilot {
         String state = d.verify() ? "VERIFIED" : "SUSPENDED";
         if (d.verify()) {
             require(d.country()!=null && COUNTRIES.contains(d.country()));
+            // The admin may correct a self-declared country. Contacts in another
+            // country lose their basis and are withdrawn (the trigger notifies).
             require(db.update("""
                 UPDATE talent.companies SET state='VERIFIED',country=? WHERE id=? AND owner_id<>?
-                AND (country IS NULL OR country=?)
-                """,d.country(),d.company(),admin,d.country())==1);
+                """,d.country(),d.company(),admin)==1);
+            db.update("""
+                DELETE FROM talent.contacts a USING talent.jobs j,talent.publications p
+                WHERE a.job_id=j.id AND j.company_id=? AND p.id=a.publication_id AND p.country<>?
+                """,d.company(),d.country());
         } else require(db.update("UPDATE talent.companies SET state='SUSPENDED' WHERE id=? AND owner_id<>?",
             d.company(),admin) == 1);
         event(admin,state,d.company(),null);
     }
 
     private UUID company(long owner) {
-        verifiedUser(owner);
-        return db.query("SELECT id FROM talent.companies WHERE owner_id=? AND state='VERIFIED' AND country IS NOT NULL FOR UPDATE",
+        return company(owner, true);
+    }
+
+    // Lock the company row only where quotas are counted.
+    private UUID company(long owner, boolean lock) {
+        verifiedUser(owner, false);
+        return db.query("SELECT id FROM talent.companies WHERE owner_id=? AND state='VERIFIED' AND country IS NOT NULL"
+                + (lock ? " FOR UPDATE" : ""),
             (rs,n) -> rs.getObject(1,UUID.class),owner).stream().findFirst()
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.FORBIDDEN));
     }
@@ -207,7 +256,11 @@ public class TalentPilot {
                         String email,List<String> met,List<String> unknown,int coverage,double similarity) {}
 
     public List<Match> results(long user, UUID job) {
-        UUID company = company(user);
+        UUID company = company(user, false);
+        require(db.queryForObject("""
+            SELECT count(*) FROM talent.events WHERE company_id=? AND action='SEARCH'
+            AND created_at>now()-interval '1 day'
+            """,Integer.class,company)<DAILY_SEARCHES);
         require(!db.queryForList("""
             SELECT 1 FROM talent.jobs j JOIN talent.index_tasks t ON t.job_id=j.id
             WHERE j.id=? AND j.company_id=? AND t.state='READY'

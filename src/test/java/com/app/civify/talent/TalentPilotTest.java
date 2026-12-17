@@ -96,7 +96,7 @@ class TalentPilotTest {
                 db.execute("CREATE TABLE permissions(id serial PRIMARY KEY,name text,description text,category text)");
                 db.execute("CREATE TABLE group_permissions(group_id int,permission_id int)");
                 for (String file:List.of("V43__private_talent_profiles.sql","V44__talent_pilot.sql",
-                        "V45__separate_talent_permissions.sql"))
+                        "V45__separate_talent_permissions.sql","V46__editable_talent_publications.sql"))
                     ScriptUtils.executeSqlScript(conn,new ClassPathResource("db/migration/"+file));
                 var profiles=new TalentService(mock(ResumeRepository.class),db);
                 var pilot=new TalentPilot(db);
@@ -118,8 +118,9 @@ class TalentPilotTest {
                 assertThrows(ResponseStatusException.class,()->pilot.createJob(2,criteria));
                 var company=(UUID)pilot.companies().getFirst().get("id");
                 assertThrows(ResponseStatusException.class,()->pilot.decide(2,new TalentPilot.Decision(company,true,"EG")));
-                assertThrows(ResponseStatusException.class,()->pilot.decide(3,new TalentPilot.Decision(company,true,"FR")));
+                pilot.decide(3,new TalentPilot.Decision(company,true,"FR"));
                 pilot.decide(3,new TalentPilot.Decision(company,true,"EG"));
+                assertEquals("EG",pilot.companies().getFirst().get("country"));
                 UUID job=pilot.createJob(2,criteria);
                 worker.tick();
                 assertTrue(pilot.results(2,job).isEmpty());
@@ -180,6 +181,16 @@ class TalentPilotTest {
                 assertEquals(2,((List<?>)pilot.dashboard(2).get("withdrawals")).size());
                 pilot.share(1,grant);
                 assertNotEquals(match.ref(),pilot.results(2,job).getFirst().ref());
+                // Drafts and approvals do not hide the published revision until applied.
+                profiles.save(1,new TalentService.Edit(2,new TalentService.Facts("Senior Engineer","Java, SQL, Docker","Developer"),null));
+                assertFalse(pilot.results(2,job).isEmpty());
+                profiles.approve(1,new TalentService.Approval(3));
+                assertEquals(50,pilot.results(2,job).getFirst().coverage());
+                assertThrows(ResponseStatusException.class,()->pilot.update(1,new TalentPilot.Grant(4,"talent-v2",true,"FR")));
+                pilot.update(1,new TalentPilot.Grant(4,"talent-v2",true,"EG"));
+                assertTrue(pilot.results(2,job).isEmpty());
+                worker.tick();
+                assertEquals(100,pilot.results(2,job).getFirst().coverage());
                 pilot.withdraw(1,false);
                 assertTrue(pilot.recommendations(1).isEmpty());
                 assertTrue(pilot.results(2,job).isEmpty());

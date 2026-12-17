@@ -27,7 +27,12 @@ import java.util.stream.Collectors;
 public class ArchivePreview {
     private final JdbcTemplate db;
     private final ObjectProvider<S3Client> clients;
-    private final Semaphore permits = new Semaphore(1);
+    private Semaphore permits = new Semaphore(2);
+
+    @Value("${civify.talent.preview.concurrency:2}")
+    void concurrency(int limit) {
+        permits = new Semaphore(Math.max(1, limit));
+    }
     @Value("${civify.talent.archive:false}") private boolean enabled;
     @Value("${civify.r2.enabled:true}") private boolean storage;
     @Value("${civify.r2.bucket:civify}") private String bucket;
