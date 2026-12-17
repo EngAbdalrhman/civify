@@ -10,6 +10,14 @@ import java.util.Optional;
 @Repository
 public interface ResumeRepository extends JpaRepository<Resume, String> {
 
+    interface TalentChoice {
+        String getId();
+        String getTitle();
+        java.time.LocalDateTime getUpdatedAt();
+    }
+
+    List<TalentChoice> findAllByUserIdOrderByUpdatedAtDesc(Long userId);
+
     List<Resume> findByUserId(Long userId);
 
     //    @Query("select r from Resume r where r.user.id = :userId and r.isDeleted != true")
