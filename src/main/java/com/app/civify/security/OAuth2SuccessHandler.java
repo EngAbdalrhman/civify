@@ -126,12 +126,17 @@ public class OAuth2SuccessHandler implements AuthenticationSuccessHandler {
         TokenService.AuthTokenPair tokens = tokenService.createAuthTokens(user);
 
         // Set Refresh Token in HttpOnly Cookie
-        Cookie refreshCookie = new Cookie(JwtConstants.REFRESH_TOKEN_COOKIE_NAME, tokens.getRefreshToken());
-        refreshCookie.setHttpOnly(true);
-        refreshCookie.setSecure(secureToken);
-        refreshCookie.setPath(JwtConstants.TOKEN_COOKIE_PATH);
-        refreshCookie.setMaxAge(JwtConstants.REFRESH_TOKEN_COOKIE_MAX_AGE);
-        response.addCookie(refreshCookie);
+        // Same attributes as password login and rotation, so the browser keeps
+        // and sends one consistent cookie (explicit SameSite instead of the browser default).
+        org.springframework.http.ResponseCookie refreshCookie = org.springframework.http.ResponseCookie
+                .from(JwtConstants.REFRESH_TOKEN_COOKIE_NAME, tokens.getRefreshToken())
+                .httpOnly(true)
+                .secure(secureToken)
+                .path(JwtConstants.TOKEN_COOKIE_PATH)
+                .maxAge(JwtConstants.REFRESH_TOKEN_COOKIE_MAX_AGE)
+                .sameSite("None")
+                .build();
+        response.addHeader(org.springframework.http.HttpHeaders.SET_COOKIE, refreshCookie.toString());
 
         String extensionRedirectUri = extractExtensionRedirectUri(request);
         String targetUrl;
